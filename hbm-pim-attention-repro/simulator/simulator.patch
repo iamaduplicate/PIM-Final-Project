@@ -1,0 +1,3207 @@
+diff --git a/Sconstruct b/Sconstruct
+index 41b882f..bf3eef8 100644
+--- a/Sconstruct
++++ b/Sconstruct
+@@ -88,8 +88,8 @@ base_path = {
+ 
+ build_flags = {
+     "gprof_option": '',
+-    "CXXFLAGS": '-g -O2 -std=c++14 -Wall -Wno-reorder -Wno-sign-compare',
+-    "LINKFLAGS": '-g -O2 -std=c++14 -Wall -Wno-reorder -Wno-sign-compare',
++    "CXXFLAGS": '-g -O2 -std=c++17 -Wall -Wno-reorder -Wno-sign-compare',
++    "LINKFLAGS": '-g -O2 -std=c++17 -Wall -Wno-reorder -Wno-sign-compare',
+ }
+ 
+ setNumJobs()
+diff --git a/lib/npy.h b/lib/npy.h
+index 2a40f00..4a4c3b2 100644
+--- a/lib/npy.h
++++ b/lib/npy.h
+@@ -34,6 +34,7 @@
+ #include <stdexcept>
+ #include <string>
+ #include <unordered_map>
++#include <iterator>
+ #include <vector>
+ 
+ namespace npy {
+diff --git a/src/CommandQueue.cpp b/src/CommandQueue.cpp
+index 52f5e00..c339b3b 100644
+--- a/src/CommandQueue.cpp
++++ b/src/CommandQueue.cpp
+@@ -412,6 +412,8 @@ vector<BusPacket*>& CommandQueue::getCommandQueue(unsigned rank, unsigned bank)
+ // checks if busPacket is allowed to be issued
+ bool CommandQueue::isIssuable(BusPacket* busPacket)
+ {
++    if ((*ranks)[busPacket->rank]->pimRank->redsumBusy())
++        return false;
+     switch (busPacket->busPacketType)
+     {
+         case REF:
+diff --git a/src/Configuration.h b/src/Configuration.h
+index 11f1713..9298f9c 100644
+--- a/src/Configuration.h
++++ b/src/Configuration.h
+@@ -37,6 +37,7 @@ class Configuration
+         NUM_COLS = getConfigParam(UINT, "NUM_COLS");
+         NUM_CHANS = getConfigParam(UINT, "NUM_CHANS");
+         NUM_PIM_BLOCKS = getConfigParam(UINT, "NUM_PIM_BLOCKS");
++        REDSUM_LATENCY = getConfigParam(UINT, "REDSUM_LATENCY");
+         NUM_RANKS = getConfigParam(UINT, "NUM_RANKS");
+         NUM_ROWS = getConfigParam(UINT, "NUM_ROWS");
+         RL = getConfigParam(UINT, "RL");
+@@ -134,6 +135,7 @@ class Configuration
+     unsigned NUM_COLS;
+     unsigned NUM_CHANS;
+     unsigned NUM_PIM_BLOCKS;
++    unsigned REDSUM_LATENCY;
+     unsigned NUM_RANKS;
+     unsigned NUM_ROWS;
+     unsigned RL;
+diff --git a/src/ConfigurationData.h b/src/ConfigurationData.h
+index c8d2100..2aeed34 100644
+--- a/src/ConfigurationData.h
++++ b/src/ConfigurationData.h
+@@ -80,6 +80,7 @@ const static ConfigurationData defaultConfiguration[] = {
+     DEFINE_UINT_CONFIG(NUM_ROWS, DEV_PARAM),
+     DEFINE_UINT_CONFIG(NUM_COLS, DEV_PARAM),
+     DEFINE_UINT_CONFIG(NUM_PIM_BLOCKS, DEV_PARAM),
++    DEFINE_DEFAULT_CONFIG(REDSUM_LATENCY, UINT, DEV_PARAM, "0"),
+     DEFINE_UINT_CONFIG(DEVICE_WIDTH, DEV_PARAM),
+     DEFINE_UINT_CONFIG(tRFC, DEV_PARAM),
+     DEFINE_UINT_CONFIG(tRFCSB, DEV_PARAM),
+diff --git a/src/MemoryController.cpp b/src/MemoryController.cpp
+index 82cfeb8..f0457d0 100644
+--- a/src/MemoryController.cpp
++++ b/src/MemoryController.cpp
+@@ -28,6 +28,7 @@
+  *  OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+  *********************************************************************************/
+ 
++#include <cstdlib>
+ #include "MemoryController.h"
+ 
+ #include <iostream>
+@@ -274,6 +275,17 @@ void MemoryController::updateCommandQueue(BusPacket* poppedBusPacket)
+             break;
+ 
+         case REF:
++            if (std::getenv("PIM_TRACE_REFRESH") != nullptr &&
++                parentMemorySystem->systemID == 0)
++            {
++                std::cout << "REFRESH_ISSUE"
++                          << " ch=" << parentMemorySystem->systemID
++                          << " rank=" << rank
++                          << " cycle=" << currentClockCycle
++                          << " tRFC=" << config.tRFC
++                          << " ready=" << currentClockCycle + config.tRFC
++                          << std::endl;
++            }
+             for (size_t i = 0; i < config.NUM_BANKS; i++)
+                 setBankStates(rank, i, Refreshing, REF, config.tRFC,
+                               currentClockCycle + config.tRFC);
+@@ -443,6 +455,15 @@ void MemoryController::updateRefresh()
+ {
+     if (refreshCountdown[refreshRank] == 0)
+     {
++        if (std::getenv("PIM_TRACE_REFRESH") != nullptr &&
++            parentMemorySystem->systemID == 0)
++        {
++            std::cout << "REFRESH_REQUEST"
++                      << " ch=" << parentMemorySystem->systemID
++                      << " rank=" << refreshRank
++                      << " cycle=" << currentClockCycle
++                      << std::endl;
++        }
+         commandQueue.needRefresh(refreshRank);
+         (*ranks)[refreshRank]->refreshWaiting = true;
+         // PRINT("REF request rank" << refreshRank << " @" << currentClockCycle);
+@@ -558,6 +579,12 @@ void MemoryController::update()
+                 // FIXME. Is it correct?
+                 // memcpy(pendingReadTransactions[i]->data,
+                 // returnTransaction[0]->data, config.BL * (JEDEC_DATA_BUS_BITS / 8));
++                if (std::getenv("PIM_TRACE_OUTPUT_DONE") != nullptr &&
++                    pendingReadTransactions[i]->tag.compare(0, 6, "output") == 0)
++                {
++                    std::cout << "PIM_OUTPUT_DONE ch=" << parentMemorySystem->systemID
++                              << " cycle=" << currentClockCycle << std::endl;
++                }
+                 returnReadData(pendingReadTransactions[i]);
+ 
+                 delete pendingReadTransactions[i];
+diff --git a/src/MemorySystem.h b/src/MemorySystem.h
+index f0681f2..a73d0ff 100644
+--- a/src/MemorySystem.h
++++ b/src/MemorySystem.h
+@@ -87,6 +87,12 @@ class MemorySystem : public MemoryObject
+     // TODO: make this a functor as well?
+     static powerCallBack_t ReportPower;
+     unsigned systemID;
++    uint64_t getOutstandingTransactionCount() const
++    {
++        return numOnTheFlyTransactions +
++               static_cast<uint64_t>(pendingTransactions.size());
++    }
++
+     uint64_t numOnTheFlyTransactions;
+ 
+   private:
+diff --git a/src/MultiChannelMemorySystem.cpp b/src/MultiChannelMemorySystem.cpp
+index 4b1c936..d32d052 100644
+--- a/src/MultiChannelMemorySystem.cpp
++++ b/src/MultiChannelMemorySystem.cpp
+@@ -581,7 +581,7 @@ int MultiChannelMemorySystem::hasPendingTransactions()
+     int num = 0;
+     for (auto chan : channels)
+     {
+-        num += chan->numOnTheFlyTransactions;
++        num += chan->getOutstandingTransactionCount();
+     }
+     return num;
+ }
+diff --git a/src/PIMCmd.cpp b/src/PIMCmd.cpp
+index 06469bd..0b407d3 100644
+--- a/src/PIMCmd.cpp
++++ b/src/PIMCmd.cpp
+@@ -41,6 +41,14 @@ void PIMCmd::fromInt(uint32_t val)
+             loopOffset_ = fromBit(val, 11, 0);
+             break;
+ 
++        case PIMCmdType::REDSUM:
++            dst_ = PIMOpdType(fromBit(val, 3, 25));
++            src0_ = PIMOpdType(fromBit(val, 3, 22));
++            isAuto_ = fromBit(val, 1, 15);
++            dstIdx_ = fromBit(val, 4, 8);
++            src0Idx_ = fromBit(val, 4, 4);
++            break;
++
+         case PIMCmdType::FILL:
+         case PIMCmdType::MOV:
+             dst_ = PIMOpdType(fromBit(val, 3, 25));
+@@ -72,6 +80,24 @@ void PIMCmd::fromInt(uint32_t val)
+ 
+ void PIMCmd::validationCheck() const
+ {
++    if (type_ == PIMCmdType::REDSUM)
++    {
++        const bool valid_dst =
++            dst_ == PIMOpdType::GRF_A || dst_ == PIMOpdType::GRF_B;
++        const bool valid_src =
++            src0_ == PIMOpdType::GRF_A || src0_ == PIMOpdType::GRF_B;
++        const bool valid_indices =
++            dstIdx_ >= 0 && dstIdx_ < 8 &&
++            src0Idx_ >= 0 && src0Idx_ < 8;
++        const bool valid_auto = isAuto_ == 0 || isAuto_ == 1;
++
++        if (!valid_dst || !valid_src || !valid_indices || !valid_auto)
++        {
++            std::cerr << "ERROR) Invalid REDSUM operands: "
++                      << toStr() << std::endl;
++            exit(-1);
++        }
++    }
+     if (type_ == PIMCmdType::MOV || type_ == PIMCmdType::FILL)
+     {
+         if (dst_ == PIMOpdType::EVEN_BANK || dst_ == PIMOpdType::ODD_BANK)
+@@ -115,6 +141,14 @@ uint32_t PIMCmd::toInt() const
+             val |= toBit(loopOffset_, 11, 0);
+             break;
+ 
++        case PIMCmdType::REDSUM:
++            val |= toBit(int(dst_), 3, 25);
++            val |= toBit(int(src0_), 3, 22);
++            val |= toBit(isAuto_, 1, 15);
++            val |= toBit(dstIdx_, 4, 8);
++            val |= toBit(src0Idx_, 4, 4);
++            break;
++
+         case PIMCmdType::FILL:
+         case PIMCmdType::MOV:
+             val |= toBit(int(dst_), 3, 25);
+@@ -164,6 +198,11 @@ std::string PIMCmd::toStr() const
+             ss << "[PC - " << loopOffset_ << "]";
+             break;
+ 
++        case PIMCmdType::REDSUM:
++            ss << opdToStr(dst_, dstIdx_) << ", ";
++            ss << opdToStr(src0_, src0Idx_);
++            break;
++
+         case PIMCmdType::FILL:
+         case PIMCmdType::MOV:
+             ss << opdToStr(dst_, dstIdx_) << ", ";
+diff --git a/src/PIMCmd.h b/src/PIMCmd.h
+index 3af4839..bb26126 100644
+--- a/src/PIMCmd.h
++++ b/src/PIMCmd.h
+@@ -13,6 +13,7 @@
+ #ifndef __PIM_CMD_HPP__
+ #define __PIM_CMD_HPP__
+ 
++#include <cstdint>
+ #include <bitset>
+ #include <iostream>
+ #include <sstream>
+@@ -30,6 +31,7 @@ enum class PIMCmdType
+     MAC,
+     MAD,
+     REV0,
++    REDSUM = REV0,
+     REV1,
+     REV2,
+     MOV,
+@@ -223,6 +225,8 @@ class PIMCmd
+                 return "ADD";
+             case PIMCmdType::MUL:
+                 return "MUL";
++            case PIMCmdType::REDSUM:
++                return "REDSUM";
+             case PIMCmdType::MAC:
+                 return "MAC";
+             case PIMCmdType::MAD:
+diff --git a/src/PIMRank.cpp b/src/PIMRank.cpp
+index fdb690a..4e45f72 100644
+--- a/src/PIMRank.cpp
++++ b/src/PIMRank.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include <bitset>
+ #include <iostream>
++#include <stdexcept>
+ 
+ #include "AddressMapping.h"
+ #include "PIMCmd.h"
+@@ -63,7 +64,30 @@ int PIMRank::getRankId() const
+     return this->rankId;
+ }
+ 
+-void PIMRank::update() {}
++bool PIMRank::redsumBusy() const
++{
++    // Pending remains busy until update() commits the buffered results.
++    return redsumPacket_ != nullptr;
++}
++
++void PIMRank::update()
++{
++    if (!redsumPacket_ || rank->currentClockCycle < redsumReadyCycle_)
++        return;
++
++    for (int pb = 0; pb < config.NUM_PIM_BLOCKS; ++pb)
++        writeOpd(pb, redsumResults_[pb], redsumCommand_.dst_,
++                 redsumPacket_, redsumCommand_.dstIdx_,
++                 redsumCommand_.isAuto_, false);
++
++    if (rank->getChanId() == 0 && rank->getRankId() == 0)
++        std::cout << "REDSUM_COMMIT cycle=" << rank->currentClockCycle
++                  << " ready=" << redsumReadyCycle_ << std::endl;
++
++    delete redsumPacket_;
++    redsumPacket_ = nullptr;
++    redsumResults_.clear();
++}
+ 
+ void PIMRank::controlPIM(BusPacket* packet)
+ {
+@@ -322,6 +346,8 @@ void PIMRank::writeOpd(int pb, BurstType& bst, PIMOpdType type, BusPacket* packe
+ 
+ void PIMRank::doPIM(BusPacket* packet)
+ {
++    if (redsumBusy())
++        throw std::runtime_error("PIM command arrived before REDSUM commit.");
+     PIMCmd cCmd;
+     packet->row = masked2accessibleRA(packet->row);
+     do
+@@ -359,6 +385,23 @@ void PIMRank::doPIM(BusPacket* packet)
+         }
+         else
+         {
++            if (cCmd.type_ == PIMCmdType::REDSUM &&
++                config.REDSUM_LATENCY > 0)
++            {
++                redsumPacket_ = new BusPacket(*packet);
++                redsumCommand_ = cCmd;
++                redsumResults_.resize(config.NUM_PIM_BLOCKS);
++                redsumReadyCycle_ =
++                    rank->currentClockCycle + config.REDSUM_LATENCY;
++
++                if (rank->getChanId() == 0 && rank->getRankId() == 0)
++                    std::cout << "REDSUM_ISSUE cycle="
++                              << rank->currentClockCycle
++                              << " ready=" << redsumReadyCycle_
++                              << " latency=" << config.REDSUM_LATENCY
++                              << std::endl;
++            }
++
+             if (cCmd.type_ == PIMCmdType::FILL || cCmd.isAuto_)
+             {
+                 if (lastRepeatIdx_ != pimPC_)
+@@ -446,6 +489,24 @@ void PIMRank::doPIMBlock(BusPacket* packet, PIMCmd cCmd, int pimblock_id)
+ 
+         writeOpd(pimblock_id, dstBst, cCmd.dst_, packet, cCmd.dstIdx_, cCmd.isAuto_, false);
+     }
++    else if (cCmd.type_ == PIMCmdType::REDSUM)
++    {
++        cCmd.validationCheck();
++
++        BurstType source;
++        BurstType destination;
++        readOpd(pimblock_id, source, cCmd.src0_, packet,
++                cCmd.src0Idx_, cCmd.isAuto_, false);
++
++        // BurstType initializes all lanes to zero.
++        destination.fp16Data_[0] = source.fp16AdderTree();
++
++        if (config.REDSUM_LATENCY > 0)
++            redsumResults_[pimblock_id] = destination;
++        else
++            writeOpd(pimblock_id, destination, cCmd.dst_, packet,
++                     cCmd.dstIdx_, cCmd.isAuto_, false);
++    }
+     else if (cCmd.type_ == PIMCmdType::MAC || cCmd.type_ == PIMCmdType::MAD)
+     {
+         BurstType dstBst;
+diff --git a/src/PIMRank.h b/src/PIMRank.h
+index 7af5fe4..4c14629 100644
+--- a/src/PIMRank.h
++++ b/src/PIMRank.h
+@@ -68,7 +68,7 @@ class PIMRank : public SimulatorObject
+ 
+   public:
+     PIMRank(ostream& simLog, Configuration& configuration);
+-    ~PIMRank() {}
++    ~PIMRank() { delete redsumPacket_; }
+ 
+     void attachRank(Rank* r);
+     int getChanId() const;
+@@ -76,6 +76,16 @@ class PIMRank : public SimulatorObject
+     int getRankId() const;
+     void setRankId(int id);
+     void update();
++    bool redsumBusy() const;
++    unsigned redsumLatency() const { return config.REDSUM_LATENCY; }
++
++  private:
++    uint64_t redsumReadyCycle_ = 0;
++    BusPacket* redsumPacket_ = nullptr;
++    PIMCmd redsumCommand_;
++    vector<BurstType> redsumResults_;
++
++  public:
+     void readHab(BusPacket* packet);
+     void writeHab(BusPacket* packet);
+     void doPIM(BusPacket* packet);
+diff --git a/src/Rank.cpp b/src/Rank.cpp
+index 2e5b28c..7733c02 100644
+--- a/src/Rank.cpp
++++ b/src/Rank.cpp
+@@ -31,6 +31,7 @@
+ #include "Rank.h"
+ 
+ #include <iostream>
++#include <stdexcept>
+ 
+ #include "AddressMapping.h"
+ #include "MemoryController.h"
+@@ -97,6 +98,9 @@ Rank::~Rank()
+ 
+ void Rank::receiveFromBus(BusPacket* packet)
+ {
++    if (pimRank->redsumBusy())
++        throw std::runtime_error(
++            "Packet arrived at REDSUM-busy rank: inspect in-flight commands.");
+     if (DEBUG_BUS)
+     {
+         PRINTN(" -- R" << getChanId() << " Receiving On Bus    : ");
+@@ -386,7 +390,9 @@ void Rank::sendToBank(BusPacket* packet)
+                 pimRank->readHab(packet);
+             packet->busPacketType = DATA;
+             readReturnPacket.push_back(packet);
+-            readReturnCountdown.push_back(config.RL);
++            readReturnCountdown.push_back(
++                config.RL + (pimRank->redsumBusy()
++                             ? pimRank->redsumLatency() : 0));
+             break;
+         case WRITE:
+             if (mode_ == dramMode::SB)
+diff --git a/src/tests/KernelTestCases.cpp b/src/tests/KernelTestCases.cpp
+index 4d30fdb..87dfe2a 100644
+--- a/src/tests/KernelTestCases.cpp
++++ b/src/tests/KernelTestCases.cpp
+@@ -12,6 +12,7 @@
+ 
+ #include "tests/KernelTestCases.h"
+ 
++#include <cmath>
+ #include "gtest/gtest.h"
+ #include "tests/PIMKernel.h"
+ 
+@@ -82,6 +83,1968 @@ TEST_F(PIMKernelFixture, gemv)
+     delete dim_data;
+ }
+ 
++
++TEST_F(PIMKernelFixture, qk_v0_padded)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 256;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIM(KernelType::GEMV, dim_data, kernel, result_);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks());
++
++    const int lanes = 16;
++    const int valid_scores = 16;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_scores) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite score at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "QK_CHECK valid=" << valid_scores
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_scores
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_scores; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "QK_SCORE " << i << " " << score << '\n';
++    }
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, qk_v0_L256_d64)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 256;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIM(KernelType::GEMV, dim_data, kernel, result_);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks());
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_scores = 256;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_scores) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite score at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "QK_CHECK valid=" << valid_scores
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_scores
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_scores; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "QK_SCORE " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, qk_v0_L512_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 256;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel);
++
++    benchmarkHostPostprocess(512, output_dim, false);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks());
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_scores = 512;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_scores) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite score at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "QK_CHECK valid=" << valid_scores
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_scores
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_scores; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "QK_SCORE " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, av_v0_L512_d128_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 512;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel);
++
++    benchmarkHostPostprocess(128, output_dim, false);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks());
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_outputs = 128;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_outputs) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite output at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "AV_CHECK valid=" << valid_outputs
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_outputs
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_outputs; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "AV_OUTPUT " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, av_v0_L512_d64_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 512;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel);
++
++    benchmarkHostPostprocess(64, output_dim, false);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks());
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_outputs = 64;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_outputs) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite output at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "AV_CHECK valid=" << valid_outputs
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_outputs
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_outputs; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "AV_OUTPUT " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, qk_v1_L512_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 256;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel, true);
++
++    benchmarkHostPostprocess(512, output_dim, true);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks(), true);
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_scores = 512;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_scores) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite score at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "QK_CHECK valid=" << valid_scores
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_scores
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_scores; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "QK_SCORE " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, av_v1_L512_d128_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 512;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel, true);
++
++    benchmarkHostPostprocess(128, output_dim, true);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks(), true);
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_outputs = 128;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_outputs) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite output at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "AV_CHECK valid=" << valid_outputs
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_outputs
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_outputs; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "AV_OUTPUT " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, av_v1_L512_d64_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 512;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel, true);
++
++    benchmarkHostPostprocess(64, output_dim, true);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks(), true);
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_outputs = 64;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_outputs) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite output at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "AV_CHECK valid=" << valid_outputs
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_outputs
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_outputs; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "AV_OUTPUT " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, qk_v0_L1024_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 256;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel);
++
++    benchmarkHostPostprocess(1024, output_dim, false);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks());
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_scores = 1024;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_scores) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite score at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "QK_CHECK valid=" << valid_scores
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_scores
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_scores; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "QK_SCORE " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, av_v0_L1024_d128_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 1024;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel);
++
++    benchmarkHostPostprocess(128, output_dim, false);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks());
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_outputs = 128;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_outputs) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite output at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "AV_CHECK valid=" << valid_outputs
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_outputs
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_outputs; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "AV_OUTPUT " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, av_v0_L1024_d64_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 1024;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel);
++
++    benchmarkHostPostprocess(64, output_dim, false);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks());
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_outputs = 64;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_outputs) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite output at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "AV_CHECK valid=" << valid_outputs
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_outputs
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_outputs; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "AV_OUTPUT " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, qk_v1_L1024_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 256;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel, true);
++
++    benchmarkHostPostprocess(1024, output_dim, true);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks(), true);
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_scores = 1024;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_scores) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite score at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "QK_CHECK valid=" << valid_scores
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_scores
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_scores; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "QK_SCORE " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, av_v1_L1024_d128_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 1024;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel, true);
++
++    benchmarkHostPostprocess(128, output_dim, true);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks(), true);
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_outputs = 128;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_outputs) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite output at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "AV_CHECK valid=" << valid_outputs
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_outputs
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_outputs; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "AV_OUTPUT " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, av_v1_L1024_d64_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 1024;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel, true);
++
++    benchmarkHostPostprocess(64, output_dim, true);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks(), true);
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_outputs = 64;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_outputs) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite output at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "AV_CHECK valid=" << valid_outputs
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_outputs
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_outputs; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "AV_OUTPUT " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, qk_v0_L2048_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 256;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel);
++
++    benchmarkHostPostprocess(2048, output_dim, false);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks());
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_scores = 2048;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_scores) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite score at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "QK_CHECK valid=" << valid_scores
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_scores
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_scores; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "QK_SCORE " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, av_v0_L2048_d128_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 2048;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel);
++
++    benchmarkHostPostprocess(128, output_dim, false);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks());
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_outputs = 128;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_outputs) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite output at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "AV_CHECK valid=" << valid_outputs
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_outputs
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_outputs; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "AV_OUTPUT " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, av_v0_L2048_d64_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 2048;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel);
++
++    benchmarkHostPostprocess(64, output_dim, false);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks());
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_outputs = 64;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_outputs) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite output at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "AV_CHECK valid=" << valid_outputs
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_outputs
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_outputs; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "AV_OUTPUT " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, qk_v1_L2048_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 256;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel, true);
++
++    benchmarkHostPostprocess(2048, output_dim, true);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks(), true);
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_scores = 2048;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_scores) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite score at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "QK_CHECK valid=" << valid_scores
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_scores
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_scores; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "QK_SCORE " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, av_v1_L2048_d128_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 2048;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel, true);
++
++    benchmarkHostPostprocess(128, output_dim, true);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks(), true);
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_outputs = 128;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_outputs) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite output at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "AV_CHECK valid=" << valid_outputs
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_outputs
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_outputs; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "AV_OUTPUT " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, av_v1_L2048_d64_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 2048;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel, true);
++
++    benchmarkHostPostprocess(64, output_dim, true);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks(), true);
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_outputs = 64;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_outputs) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite output at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "AV_CHECK valid=" << valid_outputs
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_outputs
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_outputs; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "AV_OUTPUT " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, qk_v0_L256_d128_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 256;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel);
++
++    benchmarkHostPostprocess(256, output_dim, false);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks());
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_scores = 256;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_scores) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite score at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "QK_CHECK valid=" << valid_scores
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_scores
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_scores; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "QK_SCORE " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, qk_v0_L4096_d128_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 256;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel);
++
++    benchmarkHostPostprocess(4096, output_dim, false);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks());
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_scores = 4096;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_scores) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite score at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "QK_CHECK valid=" << valid_scores
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_scores
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_scores; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "QK_SCORE " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, qk_v0_L256_d64_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 256;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel);
++
++    benchmarkHostPostprocess(256, output_dim, false);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks());
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_scores = 256;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_scores) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite score at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "QK_CHECK valid=" << valid_scores
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_scores
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_scores; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "QK_SCORE " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, qk_v1_L256_d128)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 256;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIM(KernelType::GEMV, dim_data, kernel, result_, true);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks(), true);
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_scores = 256;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_scores) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite score at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "QK_CHECK valid=" << valid_scores
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_scores
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_scores; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "QK_SCORE " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, av_v0_L256_d128)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 256;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIM(KernelType::GEMV, dim_data, kernel, result_);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks());
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_outputs = 128;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_outputs) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite output at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "AV_CHECK valid=" << valid_outputs
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_outputs
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_outputs; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "AV_OUTPUT " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, av_v0_L256_d128_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 256;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel);
++
++    benchmarkHostPostprocess(128, output_dim, false);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks());
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_outputs = 128;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_outputs) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite output at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "AV_CHECK valid=" << valid_outputs
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_outputs
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_outputs; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "AV_OUTPUT " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, av_v0_L4096_d128_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 4096;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel);
++
++    benchmarkHostPostprocess(128, output_dim, false);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks());
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_outputs = 128;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_outputs) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite output at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "AV_CHECK valid=" << valid_outputs
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_outputs
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_outputs; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "AV_OUTPUT " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, av_v0_L4096_d64_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 4096;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel);
++
++    benchmarkHostPostprocess(64, output_dim, false);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks());
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_outputs = 64;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_outputs) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite output at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "AV_CHECK valid=" << valid_outputs
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_outputs
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_outputs; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "AV_OUTPUT " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, av_v0_L256_d64_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 256;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel);
++
++    benchmarkHostPostprocess(64, output_dim, false);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks());
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_outputs = 64;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_outputs) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite output at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "AV_CHECK valid=" << valid_outputs
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_outputs
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_outputs; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "AV_OUTPUT " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, av_v1_L256_d128)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 256;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIM(KernelType::GEMV, dim_data, kernel, result_, true);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks(), true);
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_outputs = 128;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_outputs) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite output at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "AV_CHECK valid=" << valid_outputs
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_outputs
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_outputs; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "AV_OUTPUT " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, qk_v0_L4096_d128)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 256;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIM(KernelType::GEMV, dim_data, kernel, result_);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks());
++
++    const int lanes = 16;
++    const int valid_scores = 4096;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_scores) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite score at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "QK_CHECK valid=" << valid_scores
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_scores
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_scores; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "QK_SCORE " << i << " " << score << '\n';
++    }
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, av_v0_padded)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 256;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIM(KernelType::GEMV, dim_data, kernel, result_);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks());
++
++    const int lanes = 16;
++    const int valid_scores = 64;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_scores) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite score at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "AV_CHECK valid=" << valid_scores
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_scores
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_scores; ++i) {
++        const float score = static_cast<float>(
++             reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "AV_OUTPUT " << i << " " << score << '\n';
++    }
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
+ TEST_F(PIMKernelFixture, mul)
+ {
+     shared_ptr<PIMKernel> kernel = make_pim_kernel();
+@@ -142,3 +2105,438 @@ TEST_F(PIMKernelFixture, relu)
+     delete[] result_;
+     delete dim_data;
+ }
++
++
++TEST_F(PIMKernelFixture, qk_v1_L256_d128_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 256;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel, true);
++
++    benchmarkHostPostprocess(256, output_dim, true);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks(), true);
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_scores = 256;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_scores) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite score at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "QK_CHECK valid=" << valid_scores
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_scores
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_scores; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "QK_SCORE " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, qk_v1_L4096_d128_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 256;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel, true);
++
++    benchmarkHostPostprocess(4096, output_dim, true);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks(), true);
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_scores = 4096;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_scores) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite score at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "QK_CHECK valid=" << valid_scores
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_scores
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_scores; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "QK_SCORE " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, qk_v1_L256_d64_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 256;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel, true);
++
++    benchmarkHostPostprocess(256, output_dim, true);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks(), true);
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_scores = 256;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_scores) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite score at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "QK_CHECK valid=" << valid_scores
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_scores
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_scores; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "QK_SCORE " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, av_v1_L256_d128_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 256;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel, true);
++
++    benchmarkHostPostprocess(128, output_dim, true);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks(), true);
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_outputs = 128;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_outputs) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite output at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "AV_CHECK valid=" << valid_outputs
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_outputs
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_outputs; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "AV_OUTPUT " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, av_v1_L4096_d128_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 4096;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel, true);
++
++    benchmarkHostPostprocess(128, output_dim, true);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks(), true);
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_outputs = 128;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_outputs) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite output at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "AV_CHECK valid=" << valid_outputs
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_outputs
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_outputs; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "AV_OUTPUT " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, av_v1_L4096_d64_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 4096;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel, true);
++
++    benchmarkHostPostprocess(64, output_dim, true);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks(), true);
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_outputs = 64;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_outputs) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite output at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "AV_CHECK valid=" << valid_outputs
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_outputs
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_outputs; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "AV_OUTPUT " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
++
++TEST_F(PIMKernelFixture, av_v1_L256_d64_split)
++{
++    shared_ptr<PIMKernel> kernel = make_pim_kernel();
++
++    uint32_t batch_size = 1;
++    uint32_t output_dim = 4096;
++    uint32_t input_dim = 256;
++
++    DataDim *dim_data = new DataDim(KernelType::GEMV, batch_size, output_dim, input_dim, true);
++    dim_data->printDim(KernelType::GEMV);
++
++    reduced_result_ = new BurstType[dim_data->dimTobShape(output_dim)];
++    result_ = getResultPIMSplit(dim_data, kernel, true);
++
++    benchmarkHostPostprocess(64, output_dim, true);
++
++    testStatsClear();
++    expectAccuracy(KernelType::GEMV, output_dim, dim_data->output_npbst_,
++                   dim_data->getNumElementsPerBlocks(), true);
++
++    const auto previous_precision = std::cout.precision(9);
++    const int lanes = 16;
++    const int valid_outputs = 64;
++    double max_abs_error = 0.0;
++    double sum_abs_error = 0.0;
++    int nonzero_padding = 0;
++
++    for (int i = 0; i < static_cast<int>(output_dim); ++i) {
++        const double actual = static_cast<float>(
++            reduced_result_[i / lanes].fp16Data_[i % lanes]);
++
++        if (i < valid_outputs) {
++            const double expected = static_cast<float>(
++                dim_data->output_npbst_.getBurst(i / lanes).fp16Data_[i % lanes]);
++            const double error = std::abs(actual - expected);
++            ASSERT_TRUE(std::isfinite(error)) << "Nonfinite output at index " << i;
++            if (error > max_abs_error) max_abs_error = error;
++            sum_abs_error += error;
++        } else if (actual != 0.0) {
++            ++nonzero_padding;
++        }
++    }
++
++    std::cout << "AV_CHECK valid=" << valid_outputs
++              << " max_abs_error=" << max_abs_error
++              << " mean_abs_error=" << sum_abs_error / valid_outputs
++              << " nonzero_padding=" << nonzero_padding << std::endl;
++    EXPECT_EQ(nonzero_padding, 0);
++
++    for (int i = 0; i < valid_outputs; ++i) {
++    const float score = static_cast<float>(
++        reduced_result_[i / lanes].fp16Data_[i % lanes]);
++    std::cout << "AV_OUTPUT " << i << " " << score << '\n';
++    }
++
++    std::cout.precision(previous_precision);
++
++    delete[] result_;
++    delete[] reduced_result_;
++    delete dim_data;
++}
+diff --git a/src/tests/KernelTestCases.h b/src/tests/KernelTestCases.h
+index 9d25582..cdb4f68 100644
+--- a/src/tests/KernelTestCases.h
++++ b/src/tests/KernelTestCases.h
+@@ -13,6 +13,10 @@
+ #ifndef __KERNEL_TEST_CASES_H__
+ #define __KERNEL_TEST_CASES_H__
+ 
++#include <algorithm>
++#include <chrono>
++#include <iomanip>
++#include <stdexcept>
+ #include <memory>
+ #include <vector>
+ 
+@@ -113,14 +117,14 @@ class PIMKernelFixture : public testing::Test
+     }
+ 
+     BurstType* getResultPIM(KernelType kn_type, DataDim* dim_data, shared_ptr<PIMKernel> kernel,
+-                            BurstType* result)
++                            BurstType* result, bool use_redsum = false)
+     {
+         switch (kn_type)
+         {
+             case KernelType::GEMV:
+             {
+                 kernel->preloadGemv(&dim_data->weight_npbst_);
+-                kernel->executeGemv(&dim_data->weight_npbst_, &dim_data->input_npbst_, false);
++                kernel->executeGemv(&dim_data->weight_npbst_, &dim_data->input_npbst_, false, use_redsum);
+                 unsigned end_col = kernel->getResultColGemv(
+                     dim_data->dimTobShape(dim_data->input_dim_), dim_data->output_dim_);
+                 result = new BurstType[dim_data->output_dim_ * dim_data->batch_size_];
+@@ -167,8 +171,132 @@ class PIMKernelFixture : public testing::Test
+         return result;
+     }
+ 
++    BurstType* getResultPIMSplit(DataDim* dim_data,
++                                 shared_ptr<PIMKernel> kernel,
++                                 bool use_redsum = false)
++    {
++        const uint64_t start = kernel->getCycle();
++
++        kernel->preloadGemv(&dim_data->weight_npbst_);
++        kernel->runPIM();
++        const uint64_t preload_done = kernel->getCycle();
++
++        kernel->executeGemv(&dim_data->weight_npbst_,
++                            &dim_data->input_npbst_, false, use_redsum);
++
++        unsigned end_col = kernel->getResultColGemv(
++            dim_data->dimTobShape(dim_data->input_dim_),
++            dim_data->output_dim_);
++
++        const auto output_slots =
++            dim_data->output_dim_ * dim_data->batch_size_;
++        BurstType* result = new BurstType[output_slots];
++
++        kernel->readResult(result, pimBankType::ODD_BANK,
++                           output_slots, 0, 0, end_col);
++        kernel->runPIM();
++        const uint64_t finished = kernel->getCycle();
++
++        std::cout << "GEMV_PHASE_CYCLES"
++                  << " preload=" << preload_done - start
++                  << " post_preload=" << finished - preload_done
++                  << " total=" << finished - start
++                  << " use_redsum=" << use_redsum
++                  << std::endl;
++
++        return result;
++    }
++
++
++    // Keep the operation as a separate call for repeated timing.
++    __attribute__((noinline))
++    void hostPostprocess(BurstType* input, fp16* output,
++                         int count, bool already_reduced)
++    {
++        if (already_reduced)
++        {
++            for (int i = 0; i < count; ++i)
++                output[i] = input[i].fp16Data_[0];
++        }
++        else
++        {
++            for (int i = 0; i < count; ++i)
++                output[i] = input[i].fp16ReduceSum();
++        }
++    }
++
++    void benchmarkHostPostprocess(int valid_count, int physical_count,
++                                  bool already_reduced)
++    {
++        using Clock = std::chrono::steady_clock;
++        const int warmups = 50;
++        const int repeats = 200;
++        const int samples = 15;
++
++        // Allocate before timing; reuse the same output buffer.
++        std::vector<fp16> output(physical_count);
++
++        for (int count : {valid_count, physical_count})
++        {
++            for (int i = 0; i < warmups; ++i)
++            {
++                hostPostprocess(result_, output.data(), count, already_reduced);
++                asm volatile("" ::: "memory");
++            }
++
++            std::vector<double> timings;
++            timings.reserve(samples);
++
++            for (int sample = 0; sample < samples; ++sample)
++            {
++                const auto start = Clock::now();
++                for (int r = 0; r < repeats; ++r)
++                {
++                    hostPostprocess(result_, output.data(), count, already_reduced);
++                    // Compiler barrier: retain each iteration's output stores.
++                    asm volatile("" ::: "memory");
++                }
++                const auto end = Clock::now();
++
++                timings.push_back(
++                    std::chrono::duration<double, std::micro>(end - start).count()
++                    / repeats);
++            }
++
++            // Validation and checksum are outside the timed region.
++            double checksum = 0.0;
++            for (int i = 0; i < count; ++i)
++            {
++                const fp16 expected = already_reduced
++                    ? result_[i].fp16Data_[0]
++                    : result_[i].fp16ReduceSum();
++
++                if (fp16i(output[i]).ival != fp16i(expected).ival)
++                    throw std::runtime_error("Host benchmark output mismatch.");
++
++                checksum += static_cast<float>(output[i]);
++            }
++
++            std::sort(timings.begin(), timings.end());
++            const auto old_precision = std::cout.precision();
++            std::cout << std::setprecision(9)
++                      << "HOST_POSTPROCESS"
++                      << " mode=" << (already_reduced ? "lane0" : "seq_fp16")
++                      << " scope=" << (count == valid_count ? "valid" : "physical")
++                      << " outputs=" << count
++                      << " samples=" << samples
++                      << " repeats=" << repeats
++                      << " min_us=" << timings.front()
++                      << " median_us=" << timings[samples / 2]
++                      << " max_us=" << timings.back()
++                      << " checksum=" << checksum
++                      << std::endl;
++            std::cout.precision(old_precision);
++        }
++    }
++
+     void expectAccuracy(KernelType kn_type, int num_tests, NumpyBurstType precalculated_result,
+-                        uint32_t stride = 16)
++                        uint32_t stride = 16, bool already_reduced = false)
+     {
+         switch (kn_type)
+         {
+@@ -176,9 +304,24 @@ class PIMKernelFixture : public testing::Test
+             {
+                 for (int i = 0; i < num_tests; i++)
+                 {
+-                    EXPECT_FP16_EQ(result_[i].fp16ReduceSum(),
+-                                   precalculated_result.getBurst(0).fp16Data_[i]);
+-                    reduced_result_[i / stride].fp16Data_[i % stride] = result_[i].fp16ReduceSum();
++                    const fp16 actual = already_reduced
++                        ? result_[i].fp16Data_[0]
++                        : result_[i].fp16ReduceSum();
++
++                    if (already_reduced)
++                    {
++                        for (int lane = 1; lane < 16; ++lane)
++                        {
++                            EXPECT_EQ(
++                                static_cast<float>(result_[i].fp16Data_[lane]), 0.0f)
++                                << "Nonzero lane at output " << i
++                                << ", lane " << lane;
++                        }
++                    }
++                    const fp16 expected =
++                        precalculated_result.getBurst(i / 16).fp16Data_[i % 16];
++                    EXPECT_FP16_EQ(actual, expected);
++                    reduced_result_[i / stride].fp16Data_[i % stride] = actual;
+                 }
+                 return;
+             }
+diff --git a/src/tests/PIMKernel.cpp b/src/tests/PIMKernel.cpp
+index c4ca685..0790380 100644
+--- a/src/tests/PIMKernel.cpp
++++ b/src/tests/PIMKernel.cpp
+@@ -20,11 +20,13 @@
+ 
+ void PIMKernel::runPIM()
+ {
++    const auto start_cycle = cycle_;
+     while (mem_->hasPendingTransactions())
+     {
+         cycle_++;
+         mem_->update();
+     }
++    std::cout << "PIM_RUN_CYCLES delta=" << (cycle_ - start_cycle) << std::endl;
+ }
+ 
+ uint64_t PIMKernel::getCycle()
+@@ -103,6 +105,17 @@ void PIMKernel::addTransactionAll(bool is_write, int bg_idx, int bank_idx, int r
+             }
+         }
+ 
++    const uint64_t submitted_requests =
++        static_cast<uint64_t>(pim_chans_.size()) *
++        static_cast<uint64_t>(pim_ranks_.size()) *
++        static_cast<uint64_t>(num_loop);
++
++    std::cout << "PIM_BATCH_TX"
++              << " tag=" << (tag.empty() ? "UNTAGGED" : tag)
++              << " direction=" << (is_write ? "WRITE" : "READ")
++              << " requests=" << submitted_requests
++              << std::endl;
++
+     if (use_barrier)
+         addBarrier();
+ }
+@@ -288,6 +301,7 @@ void PIMKernel::preloadGemv(NumpyBurstType* operand, unsigned starting_row, unsi
+     int ch_idx = 0, ra_idx = 0, bg_idx = 0, bank_idx = 0;
+     unsigned row = 0, col = 0;
+     uint64_t addr;
++    uint64_t preload_requests = 0;
+ 
+     unsigned even_starting_row = starting_row, odd_starting_row = starting_row;
+     unsigned even_starting_col = starting_col, odd_starting_col = starting_col;
+@@ -311,6 +325,7 @@ void PIMKernel::preloadGemv(NumpyBurstType* operand, unsigned starting_row, unsi
+                                                           row, col);
+                         int d_idx = (y + tiled_y + grfb_idx) * operand->bShape[1] + x + grfa_idx;
+                         mem_->addTransaction(true, addr, &operand->bData[d_idx]);
++                        ++preload_requests;
+                     }
+                 }
+                 is_odd ? changeBank(pimBankType::ODD_BANK, ch_idx, ra_idx, bg_idx, bank_idx,
+@@ -320,6 +335,11 @@ void PIMKernel::preloadGemv(NumpyBurstType* operand, unsigned starting_row, unsi
+             }
+         }
+     }
++
++    std::cout << "GEMV_PRELOAD"
++              << " write_requests=" << preload_requests
++              << " payload_bytes=" << preload_requests * sizeof(BurstType)
++              << std::endl;
+ }
+ 
+ void PIMKernel::preloadNoReplacement(NumpyBurstType* operand, unsigned starting_row,
+@@ -361,8 +381,10 @@ void PIMKernel::preloadEltwise(NumpyBurstType* operand, pimBankType pb_type,
+    }
+ }
+ */
+-void PIMKernel::executeGemv(NumpyBurstType* w_data, NumpyBurstType* i_data, bool is_tree)
++void PIMKernel::executeGemv(NumpyBurstType* w_data, NumpyBurstType* i_data, bool is_tree, bool use_redsum)
+ {
++    if (is_tree && use_redsum)
++        throw std::invalid_argument("REDSUM currently supports the standard GEMV path.");
+     int num_output_tiles = ceil(((double)w_data->bShape[0] / (num_total_pim_blocks_)) / num_grfB_);
+     int num_input_tiles = ceil((double)w_data->bShape[1] / (double)num_grfA_);
+     int num_batch = i_data->bShape[0];
+@@ -399,6 +421,18 @@ void PIMKernel::executeGemv(NumpyBurstType* w_data, NumpyBurstType* i_data, bool
+         pim_cmds =
+             PIMCmdGen::getPIMCmds(KernelType::GEMV, 0, num_jump_of_odd_bank, num_jump_of_even_bank);
+     }
++    if (use_redsum)
++    {
++        if (pim_cmds.size() < 2 ||
++            pim_cmds[pim_cmds.size() - 2].type_ != PIMCmdType::NOP ||
++            pim_cmds.back().type_ != PIMCmdType::EXIT)
++            throw std::invalid_argument("Unexpected GEMV command sequence.");
++
++        pim_cmds.insert(
++            pim_cmds.end() - 2,
++            PIMCmd(PIMCmdType::REDSUM, PIMOpdType::GRF_B,
++                   PIMOpdType::GRF_B, 1, 0, 0));
++    }
+     setControl(&bst_hab_pim_, true, getToggleCond(), false, true);
+     parkIn();
+     changePIMMode(dramMode::SB, dramMode::HAB);
+@@ -432,6 +466,11 @@ void PIMKernel::executeGemv(NumpyBurstType* w_data, NumpyBurstType* i_data, bool
+                 for (int i = 1; i < num_input_tiles; i += 2)
+                     computeGemv(i_data, num_input_tiles, num_output_tiles, i, j, b,
+                                 pimBankType::ODD_BANK);
++                if (use_redsum)
++                {
++                    addTransactionAll(false, 0, 1, 0, col, "REDSUM_",
++                                      &null_bst_, true, num_grfB_);
++                }
+                 addTransactionAll(true, 0, 1, 0, col, "GRFB_TO_BANK_", &null_bst_, true, num_grf_);
+             }
+             changePIMMode(dramMode::HAB_PIM, dramMode::HAB);  // for grfBReset
+@@ -444,6 +483,7 @@ void PIMKernel::executeGemv(NumpyBurstType* w_data, NumpyBurstType* i_data, bool
+ void PIMKernel::computeGemv(NumpyBurstType* data, int num_input_tiles, int num_output_tiles,
+                             int inputTile, int outputTile, int batchIdx, pimBankType pb_type)
+ {
++    unsigned grf_writes = 0;
+     for (int ch_idx = 0; ch_idx < num_pim_chans_; ch_idx++)
+     {
+         for (int ra_idx = 0; ra_idx < num_pim_ranks_; ra_idx++)
+@@ -457,10 +497,16 @@ void PIMKernel::computeGemv(NumpyBurstType* data, int num_input_tiles, int num_o
+                 int input_idx =
+                     batchIdx * num_grfA_ * num_input_tiles + inputTile * num_grfA_ + gidx;
+                 mem_->addTransaction(true, addr, str, &data->bData[input_idx]);
++		++grf_writes;
+             }
+             mem_->addBarrier(ch_idx);
++
+         }
+     }
++    std::cout << "GRF_UPLOAD batch=" << batchIdx
++          << " output_tile=" << outputTile
++          << " input_tile=" << inputTile
++          << " write_requests=" << grf_writes << std::endl;
+ 
+     unsigned row = 0;
+     unsigned col = (num_grfA_ * num_grfB_) * (inputTile / 2 + outputTile * num_input_tiles / 2);
+@@ -479,6 +525,7 @@ void PIMKernel::readResult(BurstType* resultBst, pimBankType pb_type, int output
+     int bank_idx = 0;
+     int bank_offset = (int)pb_type % 2;
+     uint64_t addr;
++    unsigned output_read_requests = 0;
+ 
+     for (int x = 0; x < output_dim; x += num_grf_)
+     {
+@@ -491,9 +538,13 @@ void PIMKernel::readResult(BurstType* resultBst, pimBankType pb_type, int output
+                                               col);
+             mem_->addTransaction(false, base_addr + addr, "output", &resultBst[x + grf_idx]);
+             col++;
++            ++output_read_requests;
+         }
+         changeBank(pb_type, ch_idx, ra_idx, bg_idx, bank_idx, starting_row, starting_col, row, col);
+     }
++    std::cout << "QK_READBACK requested_slots=" << output_dim
++          << " read_requests=" << output_read_requests
++          << std::endl;
+ }
+ 
+ void PIMKernel::executeEltwise(int dim, pimBankType pb_type, KernelType ktype, int input0_row,
+diff --git a/src/tests/PIMKernel.h b/src/tests/PIMKernel.h
+index ce4f4f6..d2f72fa 100644
+--- a/src/tests/PIMKernel.h
++++ b/src/tests/PIMKernel.h
+@@ -92,7 +92,7 @@ class PIMKernel
+     void preloadEltwise(NumpyBurstType* operand, pimBankType bank_types, unsigned startingRow,
+                         unsigned startingCol);
+     */
+-    void executeGemv(NumpyBurstType* w_data, NumpyBurstType* i_data, bool is_tree);
++    void executeGemv(NumpyBurstType* w_data, NumpyBurstType* i_data, bool is_tree, bool use_redsum = false);
+     void executeEltwise(int dim, pimBankType bank_types, KernelType ktype, int input0_row,
+                         int result_row, int input1_row = 0);
+     void computeGemv(NumpyBurstType* data, int num_input_tiles, int num_output_tile, int input_tile,
